@@ -775,41 +775,65 @@
     }
 
     function extractInfo(raw) {
-      // Remove extension and bracketed/parenthesized tags like [316], (1080p)
+      // Check if filename starts with a linecount range like "362-451 "
+      const hasRangePrefix = /^\s*\d+\s*-\s*\d+\s+/.test(raw);
+
+      // Remove extension, leading linecount or range (e.g. "313 ", "362-451 "), and bracketed tags
       let clean = raw
         .replace(/\.(srt|txt)$/i, "")
+        .replace(/^\s*\d+\s*-\s*\d+\s+/, "")
+        .replace(/^\s*\d+\s+/, "")
         .replace(/\[.*?\]/g, " ")
         .replace(/\(.*?\)/g, " ")
         .replace(/[_.-]+/g, " ")
         .trim();
 
-      const lower = clean.toLowerCase();
+      // Separate glued season/part/episode markers like AssassinsS01E05 -> Assassins S01 E05, S2P2E10 -> S2 P2 E10
+      let spaced = clean
+        .replace(/([a-zA-Z])(S\d{1,2})/g, "$1 $2")
+        .replace(/(S\d{1,2})(P\d{1,2})/gi, "$1 $2")
+        .replace(/(S\d{1,2})(E\d{1,3})/gi, "$1 $2")
+        .replace(/(P\d{1,2})(E\d{1,3})/gi, "$1 $2");
 
-      // Extract season (S1, S2, Season 2, etc.)
+      const lower = spaced.toLowerCase();
+
+      // Extract combined compact S103 -> S1 E03 (3 digits: 1st digit season, last 2 digits episode)
       let season = null;
-      const sMatch = lower.match(/(?:\bs|season\s*)(\d+)\b/);
-      if (sMatch) season = parseInt(sMatch[1], 10);
+      let part = null;
+      let ep = null;
+
+      const sCompact = lower.match(/\bs(\d)(\d{2})\b/);
+      if (sCompact) {
+        season = parseInt(sCompact[1], 10);
+        ep = parseInt(sCompact[2], 10);
+      }
+
+      // Extract season (S1, S02, Season 2, etc.)
+      if (season === null) {
+        const sMatch = lower.match(/(?:\bs|season\s*)(\d{1,2})\b/);
+        if (sMatch) season = parseInt(sMatch[1], 10);
+      }
 
       // Extract part (p1, p2, part 1, etc.)
-      let part = null;
-      const pMatch = lower.match(/(?:\bp|part\s*)(\d+)\b/);
+      const pMatch = lower.match(/(?:\bp|part\s*)(\d{1,2})\b/);
       if (pMatch) part = parseInt(pMatch[1], 10);
 
       // Extract episode (Ep 01, EP1, E01, or trailing number)
-      let ep = null;
-      const eMatch = lower.match(/(?:\bep|\be|episode)\s*(\d+)\b/);
-      if (eMatch) {
-        ep = parseInt(eMatch[1], 10);
-      } else {
-        // Fallback: grab last standalone number that isn't part of season/part
-        const withoutSP = lower
-          .replace(/(?:\bs|season\s*)\d+\b/g, " ")
-          .replace(/(?:\bp|part\s*)\d+\b/g, " ")
-          .replace(/\bova\s*\d*\b/g, " ")
-          .replace(/\bno\s*\d+\b/g, " ");
-        const nums = withoutSP.match(/\b(\d+)\b/g);
-        if (nums && nums.length > 0) {
-          ep = parseInt(nums[nums.length - 1], 10);
+      if (ep === null) {
+        const eMatch = lower.match(/(?:\bep|\be|episode)\s*(\d{1,3})\b/);
+        if (eMatch) {
+          ep = parseInt(eMatch[1], 10);
+        } else {
+          // Fallback: grab last standalone number that isn't part of season/part
+          const withoutSP = lower
+            .replace(/(?:\bs|season\s*)\d+\b/g, " ")
+            .replace(/(?:\bp|part\s*)\d+\b/g, " ")
+            .replace(/\bova\s*\d*\b/g, " ")
+            .replace(/\bno\s*\d+\b/g, " ");
+          const nums = withoutSP.match(/\b(\d+)\b/g);
+          if (nums && nums.length > 0) {
+            ep = parseInt(nums[nums.length - 1], 10);
+          }
         }
       }
 
@@ -820,12 +844,13 @@
       // Extract meaningful title words
       const stopWords = new Set(["ep", "episode", "s", "p", "part", "season", "ova", "movie", "the", "and", "of", "no", "arc", "p1", "p2"]);
       const words = lower
+        .replace(/\b[spe]\d+\b/g, " ")
         .replace(/[^a-z\s]/g, " ")
         .split(/\s+/)
         .filter(w => w.length >= 3 && !stopWords.has(w))
-        .map(w => w.length > 4 && w.endsWith("s") ? w.slice(0, -1) : w); // simple singularize (fruits -> fruit)
+        .map(w => w.length > 4 && w.endsWith("s") ? w.slice(0, -1) : w);
 
-      return { clean, norm: normalize(clean), season, part, ep, isOva, isMovie, words };
+      return { clean, norm: normalize(clean), season, part, ep, isOva, isMovie, words, hasRangePrefix };
     }
 
     function wordsOverlapScore(wA, wB) {
@@ -852,38 +877,40 @@
         if (normalize(tpl) === f.norm) return tpl;
       }
 
-      // 2) Smart fuzzy match: word overlap + season/part/episode number match
+      // 2) Very flexible keyword match:
+      // As long as at least ONE title word matches (or partially matches),
+      // score it heavily by matching episode/season/part numbers.
       let bestMatch = null;
       let bestScore = 0;
 
       for (const tpl of state.template) {
         const t = extractInfo(tpl);
 
-        // OVA / Movie must align
-        if (f.isOva !== t.isOva) continue;
-        if (f.isMovie !== t.isMovie) continue;
-
-        // Episode number must match (when both have episode numbers)
-        if (f.ep !== null && t.ep !== null && f.ep !== t.ep) continue;
-        if (f.ep !== null && t.ep === null) continue;
-
-        // Season check (if file has no season, default matches S1 or no-season)
-        const fSeason = f.season !== null ? f.season : 1;
-        const tSeason = t.season !== null ? t.season : 1;
-        if (fSeason !== tSeason) continue;
-
-        // Part check
-        if (f.part !== null && t.part !== null && f.part !== t.part) continue;
-
         const wScore = wordsOverlapScore(f.words, t.words);
-        if (wScore <= 0) continue; // at least one similar word required
+        if (wScore <= 0) continue; // Need at least 1 similar word
 
         let totalScore = wScore;
-        if (f.ep !== null && t.ep === f.ep) totalScore += 10;
-        if (f.season !== null && t.season === f.season) totalScore += 3;
-        if (f.part !== null && t.part === f.part) totalScore += 2;
 
-        // Prefer shorter/closer template name on ties
+        // Bonus / penalty for OVA & Movie alignment
+        if (f.isOva === t.isOva) totalScore += 2;
+        if (f.isMovie === t.isMovie) totalScore += 2;
+
+        // Episode number alignment
+        if (f.ep !== null && t.ep !== null && f.ep === t.ep) {
+          totalScore += 15;
+        } else if (f.ep !== null && t.ep !== null && f.ep !== t.ep) {
+          // Slight penalty if episode numbers differ, but still allows fallback if needed
+          totalScore -= 1;
+        }
+
+        // Season alignment (default to S1 when omitted)
+        const fSeason = f.season !== null ? f.season : 1;
+        const tSeason = t.season !== null ? t.season : 1;
+        if (fSeason === tSeason) totalScore += 5;
+
+        // Part alignment
+        if (f.part !== null && t.part !== null && f.part === t.part) totalScore += 3;
+
         if (totalScore > bestScore) {
           bestScore = totalScore;
           bestMatch = tpl;
@@ -993,8 +1020,19 @@
       for (const file of files) {
         const text = await file.text();
         const count = parseSrtLineCount(text);
+        const info = extractInfo(file.name);
         const match = matchEpisode(file.name);
-        if (match) {
+
+        if (info.hasRangePrefix && match) {
+          // For range files like "362-451 Yozakura S2P2E10", insert directly below the matched episode row
+          const cleanName = file.name.replace(/\.(srt|txt)$/i, "");
+          if (!state.template.includes(cleanName)) {
+            const idx = state.template.indexOf(match);
+            state.template.splice(idx + 1, 0, cleanName);
+          }
+          data[cleanName] = count;
+          added++;
+        } else if (match) {
           data[match] = count;
           matched++;
         } else {
